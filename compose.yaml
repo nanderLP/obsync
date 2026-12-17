@@ -1,0 +1,18 @@
+services:
+  obsync:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    restart: unless-stopped
+    environment:
+      OBSYNC_TOKEN: ${OBSYNC_TOKEN:?Set OBSYNC_TOKEN in .env}
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - obsync:/data
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+volumes:
+  obsync:

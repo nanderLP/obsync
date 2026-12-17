@@ -1,0 +1,9 @@
+{
+  "id": "obsync",
+  "name": "Obsync",
+  "version": "0.2.0",
+  "minAppVersion": "1.11.4",
+  "description": "Sync notes and attachments with your own encrypted relay. Review overlapping edits and recover earlier versions.",
+  "author": "Obsync contributors",
+  "isDesktopOnly": false
+}

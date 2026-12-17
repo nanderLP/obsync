@@ -1,0 +1,66 @@
+.modal.obsync-dialog {
+  width: min(94vw, 820px);
+}
+.obsync-dialog .modal-title,
+.obsync-card {
+  overflow-wrap: anywhere;
+}
+.obsync-muted {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.obsync-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+  gap: 0.75rem;
+  margin-block: 0.75rem;
+}
+.obsync-cols > div {
+  min-width: 0;
+}
+.obsync-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.obsync-card {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  padding: 1rem;
+  margin-block: 0.5rem;
+}
+.obsync-card.is-reviewed {
+  border-color: var(--color-green);
+}
+.obsync-dialog pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--font-ui-small);
+  background: var(--background-secondary);
+  padding: 0.65rem;
+  max-height: 16rem;
+  overflow: auto;
+}
+.obsync-dialog pre.obsync-context {
+  background: transparent;
+  color: var(--text-muted);
+  margin: 0;
+}
+input.obsync-path,
+.obsync-card textarea {
+  width: 100%;
+  margin-block: 0.7rem;
+}
+.obsync-card textarea {
+  min-height: 7rem;
+  font-family: var(--font-monospace);
+  resize: vertical;
+}
+.obsync-card summary {
+  margin-block: 0.6rem;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.obsync-status {
+  cursor: pointer;
+}

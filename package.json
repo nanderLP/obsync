@@ -1,0 +1,27 @@
+{
+  "name": "obsync",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "npm run check && node build.mjs",
+    "test": "node build.mjs && tsx --test tests/*.test.ts",
+    "start": "node server/index.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "ws": "8.23.3"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "diff": "8.0.4",
+    "esbuild": "0.28.2",
+    "obsidian": "1.16.0",
+    "prettier": "3.10.3",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3"
+  }
+}
