@@ -4,7 +4,15 @@ An offline-first Obsidian community plugin and a self-hosted, single-vault relay
 
 **Preview release.** Start with a copy of your vault. Automated tests use an Obsidian host simulation, real filesystem directories, HTTP and SQLite. Real desktop, iOS and Android validation and an independent security review are still outstanding. Keep independent backups.
 
-**Upgrading from 0.2.x** — Install the 0.3.0 plugin on each device and reload Obsidian. Keep the existing relay, vault key and local checkpoints. The 0.2.x plugin can continue to sync notes on the same relay. Settings sync is opt-in on each device.
+**Self-updates from 0.4.0** — Install the complete `dist/obsync` release once on each device. With **Sync settings and plugins** and **Installed community plugins** enabled, install a newer build on one device. The other devices receive it through the existing relay. Restart Obsidian when prompted. Running code stays loaded until restart. This uses the same trust and individual approval settings as other community plugins. To opt out, add `obsync` to **Excluded plugin IDs**. An older client can still sync normally but cannot update itself.
+
+The updater checks file consistency, compatibility and version order. It accepts only a higher three-part version. The build checksum detects incomplete copies. Anyone with vault write access can supply code, so only pair trusted devices. For recovery, reinstall a complete build from a trusted copy. Local backups are in `.obsync-recovery/`. No relay upgrade is required.
+
+**Upgrading to 0.3.1** — Update each device that syncs settings. ZotFlow reading positions, zoom and other `viewStates` entries stay on the device. Other ZotFlow preferences and themes still sync. Older clients can still publish reading positions. Older encrypted history stays intact. No relay or checkpoint changes are needed.
+
+Automatic sync uses file events, live relay hints and a 30-second fallback. Directory checks catch missed file events about every two minutes. Content checks rotate over an hour of continuous polling, so an external edit that preserves all file timestamps and size and emits no event may take up to an hour plus the next poll. Startup and **Sync now and check all files** still check the entire vault.
+
+**Upgrading from 0.2.x** — Install the current plugin on each device and reload Obsidian. Keep the existing relay, vault key and local checkpoints. The 0.2.x plugin can continue to sync notes on the same relay. Settings sync is opt-in on each device.
 
 ## Deploy one relay per vault
 
@@ -43,7 +51,7 @@ For a non-container installation, run `npm ci --omit=dev --ignore-scripts` in th
 
 ## Sync settings and plugins
 
-On the device with your preferred setup, turn on **Settings → Obsync → Sync settings and plugins**, then **Save settings**. Wait for **Synced** and repeat on each trusted device. This one switch covers compatible community plugins, their enabled state and settings, general settings, hotkeys, appearance, supported core plugins, themes and CSS snippets. All categories start selected. Workspaces, Obsync itself, its connection details, arbitrary plugin files and other hidden paths stay local.
+On the device with your preferred setup, turn on **Settings → Obsync → Sync settings and plugins**, then **Save settings**. Wait for **Synced** and repeat on each trusted device. This one switch covers compatible community plugins, their enabled state and settings, general settings, hotkeys, appearance, supported core plugins, themes and CSS snippets. All categories start selected. Workspaces, Obsync activation and connection details, arbitrary plugin files and other hidden paths stay local.
 
 **Only enable this for trusted vaults.** A device with the vault key and relay access can distribute executable plugin code to your devices. Incoming installs and updates are automatic by default. Under **Customize settings sync on this device**, you can require individual approval, disable categories or exclude plugin IDs (folder names such as `obsidian-linter`). Exclusions cover installation, activation and settings. Some plugins store secrets, local paths or frequently changing data in `data.json`. Exclude those plugins before the first sync. Turning off sync does not erase previously published history or private recovery copies.
 

@@ -71,6 +71,9 @@ function client(relay: Remote, root = ".obsidian", mobile = false) {
   }
   return {
     disk,
+    advance: (ms: number) => {
+      time += ms
+    },
     prefs,
     plugin,
     text,
@@ -80,6 +83,7 @@ function client(relay: Remote, root = ".obsidian", mobile = false) {
     file,
     sync,
     settle,
+    recover: () => engine.recover(),
     restart: () => {
       engine = load()
     },
@@ -378,4 +382,355 @@ test("a lost commit reply and concurrent writes rebase without losing either dev
   await y.settle()
   await x.settle()
   for (const d of [x, y]) assert.deepEqual(d.get("app.json"), { a: 1, b: 2 })
+})
+
+test("ZotFlow positions never travel, even on merge, restart or remote deletion", async (t) => {
+  const { a, b } = await setup(t)
+  const desktop = client(a.engine.relay),
+    phone = client(b.engine.relay, ".phone", true)
+  const path = "plugins/zotflow/data.json"
+  desktop.plugin("zotflow")
+  desktop.json(path, { settings: { a: 1 }, viewStates: { page: 17 }, customThemes: [] })
+  await desktop.settle()
+  await phone.settle()
+  assert.deepEqual(phone.get(path), { settings: { a: 1 }, customThemes: [] })
+  phone.json(path, { ...phone.get(path), viewStates: { page: 4 } })
+  assert.equal((await phone.sync()).waiting, false)
+  desktop.json(path, { ...desktop.get(path), viewStates: { page: 21 } })
+  assert.equal((await desktop.sync()).waiting, false)
+  phone.json(path, { ...phone.get(path), settings: { a: 2 } })
+  desktop.json(path, { ...desktop.get(path), customThemes: ["custom"] })
+  await phone.settle()
+  desktop.restart()
+  assert.deepEqual((await desktop.settle()).conflicts, [])
+  await phone.settle()
+  assert.deepEqual(desktop.get(path), {
+    settings: { a: 2 },
+    customThemes: ["custom"],
+    viewStates: { page: 21 },
+  })
+  assert.deepEqual(phone.get(path), { ...desktop.get(path), viewStates: { page: 4 } })
+  desktop.disk.files.delete(desktop.file(path))
+  await desktop.settle()
+  await phone.settle()
+  assert.deepEqual(phone.get(path), { viewStates: { page: 4 } })
+  assert.equal((await phone.sync()).waiting, false)
+  await desktop.settle()
+  assert.equal(desktop.text(path), null)
+  for await (const entry of a.engine.relay.pull(genesis())) {
+    for (const change of entry.configChanges ?? [])
+      if (change.path === path && change.file) {
+        assert.ok(!("viewStates" in JSON.parse(decode(await a.engine.relay.download(change.file)))))
+      }
+  }
+})
+
+test("legacy remote positions cannot replace local positions or leak through a merge", async (t) => {
+  const { a, keys } = await setup(t),
+    relay = a.engine.relay,
+    desk = client(relay)
+  const path = "plugins/zotflow/data.json"
+  desk.plugin("zotflow")
+  desk.json(path, { viewStates: { page: 1 }, settings: { dark: false }, customThemes: [] })
+  await desk.settle()
+  let head = genesis()
+  for await (const entry of relay.pull(head)) head = entry.head
+  const { describe } = await import("../src/model")
+  const { utf } = await import("../src/crypto")
+  const bytes = utf(
+    JSON.stringify({ viewStates: { page: 999 }, settings: { dark: true }, customThemes: [] }),
+  )
+  const file = { ...(await describe(keys, path, bytes)), version: "1.0.0" }
+  await relay.upload(file, await relay.missing(file.blocks), async () => bytes)
+  const legacy = await relay.prepare(head, [], [{ path, file }])
+  await legacy.publish()
+  head = { seq: head.seq + 1, hash: legacy.hash }
+  desk.json(path, { ...desk.get(path), customThemes: ["blue"] })
+  assert.deepEqual((await desk.settle()).conflicts, [])
+  assert.deepEqual(desk.get(path), {
+    viewStates: { page: 1 },
+    settings: { dark: true },
+    customThemes: ["blue"],
+  })
+  let published = 0
+  for await (const entry of relay.pull(head)) {
+    const next = entry.configChanges?.find((c) => c.path === path)?.file
+    if (next) {
+      published++
+      assert.equal(JSON.parse(decode(await relay.download(next))).viewStates, undefined)
+    }
+  }
+  assert.equal(published, 1)
+})
+
+test("a verified matching note cursor saves a pull, a different cursor never does", async (t) => {
+  const { a } = await setup(t),
+    relay = a.engine.relay,
+    c = client(relay)
+  const pull = relay.pull.bind(relay)
+  let count = 0
+  relay.pull = (...args) => {
+    count++
+    return pull(...args)
+  }
+  await c.sync(undefined, false, genesis())
+  assert.equal(count, 0)
+  await c.sync(undefined, false, { seq: 0, hash: "1".repeat(64) })
+  assert.equal(count, 1)
+  await c.sync(undefined, false, { seq: 1, hash: "1".repeat(64) })
+  assert.equal(count, 2)
+})
+
+test("adopting a legacy checkpoint does not rewrite history or resync each scroll", async (t) => {
+  const { a, keys } = await setup(t),
+    relay = a.engine.relay,
+    desk = client(relay)
+  const path = "plugins/zotflow/data.json"
+  desk.plugin("zotflow")
+  await desk.settle()
+  let head = genesis()
+  for await (const entry of relay.pull(head)) head = entry.head
+  const { describe } = await import("../src/model")
+  const { utf } = await import("../src/crypto")
+  const bytes = utf(JSON.stringify({ viewStates: { page: 999 }, settings: { dark: true } }))
+  const file = { ...(await describe(keys, path, bytes)), version: "1.0.0" }
+  await relay.upload(file, await relay.missing(file.blocks), async () => bytes)
+  const legacy = await relay.prepare(head, [], [{ path, file }])
+  await legacy.publish()
+  head = { seq: head.seq + 1, hash: legacy.hash }
+  await desk.settle()
+  assert.deepEqual(desk.get(path), { settings: { dark: true } })
+  desk.restart()
+  for (let page = 0; page < 4; page++) {
+    desk.json(path, { settings: { dark: true }, viewStates: { page } })
+    assert.equal((await desk.sync()).waiting, false)
+  }
+  for await (const _ of relay.pull(head)) assert.fail("Unexpected upload")
+  assert.equal(decode(await relay.download(file)), decode(bytes))
+})
+
+test("settings cache skips unchanged bytes, checks stamps, manual sync, hourly checks and version changes", async (t) => {
+  const { a } = await setup(t),
+    desk = client(a.engine.relay),
+    path = "plugins/x/data.json"
+  const disk = desk.disk
+  Object.assign(disk, {
+    stamp: async (p: string) =>
+      p === ".obsidian" ? "root" : disk.files.has(p) ? String(disk.versions.get(p)) : null,
+  })
+  desk.plugin("x")
+  desk.json(path, { a: 1 })
+  await desk.settle()
+  let reads = 0
+  const read = disk.read.bind(disk)
+  disk.read = async (p) => {
+    if (p === desk.file(path)) reads++
+    return read(p)
+  }
+  await desk.sync()
+  assert.equal(reads, 0)
+  desk.json(path, { a: 2 })
+  assert.equal((await desk.sync()).waiting, true)
+  await desk.settle()
+  const changed = reads
+  await desk.sync(undefined, true)
+  assert.ok(reads > changed)
+  const before = reads
+  desk.advance(3600000)
+  await desk.sync()
+  assert.ok(reads > before)
+  const cached = reads
+  desk.plugin("x", "2.0.0")
+  await desk.settle()
+  assert.ok(reads > cached)
+})
+
+test("same-stamp offline changes survive incoming settings and concurrent scrolling", async (t) => {
+  const { a, b } = await setup(t),
+    desk = client(a.engine.relay),
+    phone = client(b.engine.relay)
+  const path = "plugins/zotflow/data.json"
+  const disk = desk.disk
+  Object.assign(disk, {
+    stamp: async (p: string) => (p === ".obsidian" || disk.files.has(p) ? "fixed" : null),
+  })
+  desk.plugin("zotflow")
+  desk.json(path, { viewStates: { page: 1 }, settings: { n: 1 }, customThemes: [] })
+  await desk.settle()
+  await phone.settle()
+  desk.json(path, { viewStates: { page: 2 }, settings: { n: 1 }, customThemes: ["local"] })
+  phone.json(path, { settings: { n: 2 }, customThemes: [] })
+  await phone.settle()
+  const write = disk.write.bind(disk)
+  let changed = false
+  disk.write = async (p, data) => {
+    await write(p, data)
+    if (!changed && p.endsWith(".stage")) {
+      changed = true
+      desk.json(path, { ...desk.get(path), viewStates: { page: 3 } })
+    }
+  }
+  await desk.settle()
+  assert.ok(changed)
+  assert.deepEqual(desk.get(path), {
+    viewStates: { page: 3 },
+    settings: { n: 2 },
+    customThemes: ["local"],
+  })
+  await phone.settle()
+  assert.deepEqual(phone.get(path), { settings: { n: 2 }, customThemes: ["local"] })
+})
+
+async function release(
+  c: ReturnType<typeof client>,
+  version: string,
+  code = "build " + version,
+  minimum = "1.11.4",
+) {
+  const { digest } = await import("../src/crypto")
+  const css = ".obsync{--v:" + version + "}"
+  c.put("plugins/obsync/main.js", code)
+  c.put("plugins/obsync/styles.css", css)
+  c.json("plugins/obsync/manifest.json", {
+    id: "obsync",
+    version,
+    minAppVersion: minimum,
+    isDesktopOnly: false,
+    obsyncBuild: await digest(JSON.stringify([version, code, css])),
+  })
+}
+
+function selfClient(relay: Remote, root = ".obsidian") {
+  const c = client(relay, root)
+  const writes: string[] = []
+  const disk = Object.assign(c.disk, {
+    replace: async (path: string, before: Uint8Array, after: Uint8Array<ArrayBuffer>) => {
+      assert.deepEqual(c.disk.files.get(path), before)
+      writes.push(path)
+      c.disk.put(path, after)
+    },
+  })
+  return { ...c, disk, writes }
+}
+
+test("self-updates use a separate record, preserve private files, back up and install manifest last", async (t) => {
+  const { a, b } = await setup(t)
+  const sender = selfClient(a.engine.relay),
+    receiver = selfClient(b.engine.relay, ".phone")
+  await release(sender, "0.4.1")
+  await release(receiver, "0.4.0")
+  receiver.json("plugins/obsync/data.json", { private: true })
+  receiver.json("community-plugins.json", ["obsync"])
+  await sender.settle()
+  let updates = 0
+  for await (const entry of a.engine.relay.pull(genesis())) {
+    assert.ok(!entry.configChanges?.some((c) => c.path.startsWith("plugins/obsync/")))
+    if (entry.update) updates++
+  }
+  assert.equal(updates, 1)
+  let restart = false
+  for (let i = 0; i < 4; i++) restart ||= (await receiver.sync()).restart
+  assert.ok(restart)
+  assert.deepEqual(
+    receiver.writes.map((p) => p.split("/").pop()),
+    ["styles.css", "main.js", "manifest.json"],
+  )
+  assert.equal(receiver.text("plugins/obsync/main.js"), "build 0.4.1")
+  assert.deepEqual(receiver.get("plugins/obsync/data.json"), { private: true })
+  assert.deepEqual(receiver.get("community-plugins.json"), ["obsync"])
+  assert.ok(
+    [...receiver.disk.files].some(
+      ([p, b]) =>
+        p.startsWith(".obsync-recovery/") && p.endsWith("/main.js") && decode(b) === "build 0.4.0",
+    ),
+  )
+  receiver.restart()
+  await receiver.settle()
+  assert.equal(receiver.writes.length, 3)
+  await release(sender, "0.4.0")
+  await sender.settle()
+  assert.equal(sender.text("plugins/obsync/main.js"), "build 0.4.1")
+})
+test("approval, exclusions and disabled plugin sync gate self-updates", async (t) => {
+  const { a, b } = await setup(t)
+  const sender = selfClient(a.engine.relay),
+    receiver = selfClient(b.engine.relay)
+  await release(sender, "0.4.1")
+  await release(receiver, "0.4.0")
+  await sender.settle()
+  receiver.prefs.disabled.push("plugins")
+  await receiver.settle()
+  receiver.prefs.disabled = []
+  receiver.prefs.excluded.push("obsync")
+  await receiver.settle()
+  receiver.prefs.excluded = []
+  receiver.prefs.approveCode = true
+  const r = await receiver.settle()
+  assert.equal(receiver.writes.length, 0)
+  const conflict = r.conflicts.find((c) => c.approval)!
+  assert.equal(conflict.path, "plugins/obsync/package")
+  assert.equal((await receiver.sync({ conflict, choice: "remote" })).resolved, true)
+  assert.equal(receiver.text("plugins/obsync/main.js"), "build 0.4.1")
+})
+test("self-update never removes a live entry point and resumes an interrupted install offline", async (t) => {
+  const { a, b } = await setup(t)
+  const sender = selfClient(a.engine.relay),
+    receiver = selfClient(b.engine.relay)
+  await release(sender, "0.4.2")
+  await release(receiver, "0.4.0")
+  await sender.settle()
+  const replace = receiver.disk.replace
+  receiver.disk.replace = async (p, x, y) => {
+    if (p.endsWith("/manifest.json")) throw Error("power lost")
+    await replace(p, x, y)
+  }
+  await assert.rejects(receiver.settle(), /power lost/)
+  assert.equal(receiver.text("plugins/obsync/main.js"), "build 0.4.2")
+  assert.equal(receiver.get("plugins/obsync/manifest.json").version, "0.4.0")
+  receiver.disk.replace = replace
+  receiver.restart()
+  b.engine.relay.pull = async function* () {
+    throw Error("offline")
+  }
+  assert.equal(await receiver.recover(), true)
+  assert.equal(receiver.get("plugins/obsync/manifest.json").version, "0.4.2")
+})
+test("self-update skips incomplete builds, incompatible versions and same-version rewrites", async (t) => {
+  const { a, b } = await setup(t)
+  const sender = selfClient(a.engine.relay),
+    receiver = selfClient(b.engine.relay)
+  await release(sender, "0.4.1")
+  sender.put("plugins/obsync/main.js", "partial")
+  assert.ok((await sender.settle()).invalid.includes("plugins/obsync/package"))
+  await release(receiver, "0.4.0")
+  await receiver.settle()
+  await release(sender, "0.4.1")
+  await sender.settle()
+  await release(receiver, "0.4.1", "other build")
+  assert.ok((await receiver.settle()).invalid.length)
+  assert.equal(receiver.writes.length, 0)
+  await release(sender, "0.4.2", "future", "99.0.0")
+  await sender.settle()
+  await receiver.settle()
+  assert.equal(receiver.writes.length, 0)
+})
+
+test("failed update download leaves the installation untouched until a successful retry", async (t) => {
+  const { a, b } = await setup(t)
+  const sender = selfClient(a.engine.relay),
+    receiver = selfClient(b.engine.relay)
+  await release(sender, "0.4.3")
+  await release(receiver, "0.4.0")
+  await sender.settle()
+  const download = b.engine.relay.download.bind(b.engine.relay)
+  b.engine.relay.download = async (file, ...args) => {
+    if (file.path === "plugins/obsync/package") throw Error("connection interrupted")
+    return download(file, ...args)
+  }
+  await assert.rejects(receiver.settle(), /connection interrupted/)
+  assert.equal(receiver.writes.length, 0)
+  assert.equal(receiver.text("plugins/obsync/main.js"), "build 0.4.0")
+  b.engine.relay.download = download
+  await receiver.settle()
+  assert.equal(receiver.text("plugins/obsync/main.js"), "build 0.4.3")
 })

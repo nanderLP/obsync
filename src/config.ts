@@ -1,3 +1,4 @@
+import { nextAudit } from "./audit"
 import { decode, utf, type Bytes } from "./crypto"
 import { type Disk } from "./disk"
 import { type Head, canonical, check, describe, genesis, same } from "./model"
@@ -6,6 +7,10 @@ import type { Conflict, Decision } from "./plan"
 import { Checkpoints, type Slots } from "./state"
 import {
   allowed,
+  selfPackage,
+  localSettings,
+  sharedSettings,
+  hasLocalFields,
   bundle,
   category,
   manifest,
@@ -22,6 +27,7 @@ import {
   type Preferences,
 } from "./config-files"
 import { choose, equivalent, matches } from "./config-plan"
+import { completeRelease, installUpdate } from "./update"
 import { install, stage, type Step } from "./config-install"
 
 class InvalidSettings extends Error {}
@@ -57,14 +63,15 @@ const empty = (): State => ({ head: genesis(), generation: 0, base: {}, remote: 
 // This stream shares the note log, authenticated blocks and CAS, but owns
 // its cursor. A client can opt in years later, or pause a single category.
 export class ConfigSync {
+  stagedVersion?: string
   private journal: Checkpoints<State>
   private state?: State
   private samples = new Map<string, { file: ConfigFile | null; since: number }>()
-  private packages = new Map<string, { stamp: string; ref: ConfigFile }>()
+  private snapshots = new Map<string, { stamp: string; ref: ConfigFile; audit: number }>()
+  private projected = new WeakMap<ConfigFile, ConfigFile | null>()
   private available = new Map<string, ReturnType<typeof manifest>>()
   private now: () => number
   private enabledCache?: { file: ConfigFile; ids: string[] }
-  private recheck = 0
   constructor(
     private disk: Disk,
     readonly relay: Remote,
@@ -123,6 +130,8 @@ export class ConfigSync {
       for (const name of await children("themes")) paths.add("themes/" + name + "/package")
     if (on("snippets")) for (const name of await children("snippets")) paths.add("snippets/" + name)
     const result = [...paths].filter((path) => allowed(path, this.prefs))
+    if (this.disk.replace && on("plugins") && !this.prefs.excluded.includes("obsync"))
+      result.push(selfPackage)
     const names = new Set<string>()
     for (const path of result) {
       check(!names.has(canonical(path)), "Configuration name collision: " + path)
@@ -131,15 +140,42 @@ export class ConfigSync {
     return result
   }
 
+  // A pre-upgrade checkpoint may include local fields. If only those
+  // differ, retain its real relay reference until a shared setting changes.
+  private async baseline(path: string, local: ConfigFile | null, base?: ConfigFile) {
+    if (
+      !base ||
+      !hasLocalFields(path) ||
+      equivalent(local, base) ||
+      base.version !== this.available.get(path.split("/")[1])?.version
+    )
+      return local
+    let projected = this.projected.get(base)
+    if (projected === undefined) {
+      const shared = sharedSettings(path, await this.relay.download(base))
+      projected = shared && { ...(await describe(this.relay.keys, path, shared)), version: base.version }
+      this.projected.set(base, projected)
+    }
+    return equivalent(local, projected) ? base : local
+  }
+
   private async snapshot(path: string, state: State, force: boolean): Promise<Snapshot> {
     const files = members(path).map((p) => this.physical(p))
     let stamp = ""
-    if (bundle(path) && this.disk.stamp) {
-      stamp = JSON.stringify(await Promise.all(files.map((p) => this.disk.stamp!(p))))
-      const cached = this.packages.get(path)
+    if (path !== enabledPath && this.disk.stamp) {
+      const stamps = await Promise.all(files.map((p) => this.disk.stamp!(p)))
+      if (!force && !state.base[path] && !state.remote[path] && stamps.every((s) => s === null)) {
+        this.snapshots.delete(path)
+        return { raw: [], local: null }
+      }
+      stamp = JSON.stringify(stamps)
+      const cached = this.snapshots.get(path)
       if (
         !force &&
         cached?.stamp === stamp &&
+        this.now() < cached.audit &&
+        (category(path) !== "data" ||
+          cached.ref.version === this.available.get(path.split("/")[1])?.version) &&
         equivalent(cached.ref, state.base[path] ?? null) &&
         equivalent(cached.ref, state.remote[path] ?? null)
       )
@@ -147,7 +183,7 @@ export class ConfigSync {
     }
     const raw = await Promise.all(files.map((p) => this.disk.read(p)))
     if (raw.every((b) => b === null) && path !== enabledPath) {
-      this.packages.delete(path)
+      this.snapshots.delete(path)
       return { raw, local: null }
     }
     let bytes: Bytes,
@@ -155,6 +191,7 @@ export class ConfigSync {
     if (bundle(path)) {
       bytes = parseLocal(() => utf(JSON.stringify(raw.map((b) => (b === null ? null : decode(b))))))
       info = parseLocal(() => unpack(path, bytes).info)
+      if (path === selfPackage && !(await completeRelease(raw))) throw new InvalidSettings()
     } else if (path === enabledPath) {
       const ids: string[] = parseLocal(() => JSON.parse(decode(normalize(path, raw[0] ?? utf("[]")))))
       const previous = state.base[path]
@@ -183,13 +220,19 @@ export class ConfigSync {
       }
       bytes = normalize(path, utf(JSON.stringify(active)))
     } else {
-      bytes = parseLocal(() => normalize(path, raw[0]!))
+      const shared = parseLocal(() => sharedSettings(path, raw[0]!))
+      if (!shared) {
+        this.snapshots.delete(path)
+        return { raw, local: await this.baseline(path, null, state.base[path]) }
+      }
+      bytes = shared
       if (category(path) === "data") info.version = this.available.get(path.split("/")[1])!.version
     }
     const local = { ...(await describe(this.relay.keys, path, bytes)), ...info }
-    parseLocal(() => validateConfig({ path, file: local }))
-    if (stamp) this.packages.set(path, { stamp, ref: local })
-    return { raw, bytes, local }
+    parseLocal(() => validateConfig({ path, file: local }, path === selfPackage))
+    const ref = await this.baseline(path, local, state.base[path])
+    if (stamp && ref) this.snapshots.set(path, { stamp, ref, audit: nextAudit(path, this.now()) })
+    return { raw, bytes, local: ref }
   }
 
   private stable(path: string, local: ConfigFile | null) {
@@ -206,12 +249,17 @@ export class ConfigSync {
       waiting = false
     for (const item of state.pending!.items) {
       if (item.ops.length) {
-        if (!(await install(this.disk, this.relay.keys, item.ops))) {
+        const installed =
+          item.path === selfPackage
+            ? await installUpdate(this.disk, this.relay.keys, this.env.root, item.ops)
+            : await install(this.disk, this.relay.keys, item.ops)
+        if (!installed) {
           waiting = true
           continue
         }
+        if (item.path === selfPackage) this.stagedVersion = item.file?.version
         restart ||= !["app.json", "appearance.json", "hotkeys.json", "types.json"].includes(item.path)
-        this.packages.delete(item.path)
+        this.snapshots.delete(item.path)
       }
       set(state.base, item)
       if (item.managed) state.managed = item.managed
@@ -233,15 +281,15 @@ export class ConfigSync {
       throw e
     }
   }
-  async sync(decision?: Decision, force = false) {
+  async sync(decision?: Decision, force = false, verified?: Head) {
     try {
-      return await this.run(decision, force)
+      return await this.run(decision, force, verified)
     } catch (e) {
       this.state = undefined
       throw e
     }
   }
-  private async run(decision?: Decision, force = false) {
+  private async run(decision?: Decision, force = false, verified?: Head) {
     const state = (this.state ??= await this.journal.load())
     const report = {
       conflicts: [] as Conflict[],
@@ -252,19 +300,25 @@ export class ConfigSync {
       deferred: [] as string[],
       exclude: undefined as string | undefined,
     }
-    if (force || this.now() >= this.recheck) {
-      this.packages.clear()
-      this.recheck = this.now() + 900000
-    }
+    if (force) this.snapshots.clear()
     const previous = state.head
     const receipt = state.pending?.receipt
     let acknowledged = !receipt
     if (state.pending && acknowledged) Object.assign(report, await this.apply(state))
-    for await (const entry of this.relay.pull(previous)) {
+    // The note pass just checked this exact cursor. A notification alone
+    // is never enough to skip the authenticated pull.
+    const current = !receipt && verified?.seq === previous.seq && verified.hash === previous.hash
+    for await (const entry of current ? [] : this.relay.pull(previous)) {
       if (entry.head.seq === previous.seq + 1 && entry.head.hash === receipt) acknowledged = true
       for (const change of entry.configChanges ?? []) {
         validateConfig(change)
         set(state.remote, change)
+      }
+      if (entry.update) {
+        const update = { path: selfPackage, file: entry.update }
+        validateConfig(update, true)
+        const previous = state.remote[selfPackage]
+        if (!previous || newer(entry.update.version!, previous.version!) > 0) set(state.remote, update)
       }
       state.head = entry.head
     }
@@ -316,7 +370,18 @@ export class ConfigSync {
         throw e
       }
       const { local, bytes, raw } = snapshot
+      if (path === selfPackage && !local) continue
       if (local && !this.compatible(local)) continue
+      if (
+        path === selfPackage &&
+        remote &&
+        local &&
+        !equivalent(local, remote) &&
+        newer(local.version!, remote.version!) === 0
+      ) {
+        report.invalid.push("Obsync builds differ at the same version. Install a newer build.")
+        continue
+      }
       if (kind === "data" && remote) {
         const version = this.available.get(id)!.version
         // A release can migrate its data. Never install settings from a
@@ -369,12 +434,16 @@ export class ConfigSync {
       let ops: Step[] = []
       if (!same(file, local) || refresh) {
         let after: (Bytes | null)[]
-        if (!file) after = raw.map(() => null)
+        if (!file) after = raw.map((before) => localSettings(path, null, before))
         else {
           const data = selected.data ?? (await this.relay.download(file))
           if (bundle(path)) {
             const pkg = unpack(path, data)
             check(this.compatible(pkg.info) && pkg.info.version === file.version, "Incompatible package")
+            if (path === selfPackage && !(await completeRelease(pkg.files))) {
+              report.invalid.push("Incomplete Obsync update")
+              continue
+            }
             after = pkg.files
           } else if (path === enabledPath) {
             const ids: string[] = JSON.parse(decode(normalize(path, data)))
@@ -384,7 +453,7 @@ export class ConfigSync {
               ...ids.filter((id) => this.available.has(id)),
             ]
             after = [utf(JSON.stringify([...new Set(next)], null, 2))]
-          } else after = [normalize(path, data)]
+          } else after = [localSettings(path, data, raw[0])]
         }
         ops = await stage(this.disk, this.relay.keys, this.env.root, path, raw, after)
         if (ops.every((op) => same(op.before, op.after))) ops = []

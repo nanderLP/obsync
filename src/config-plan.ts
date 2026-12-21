@@ -4,7 +4,16 @@ import type { Remote } from "./remote"
 import type { Conflict, Decision } from "./plan"
 import { merge } from "./merge"
 import { mergeJson, mergeMembers, serialize } from "./json-merge"
-import { bundle, category, newer, normalize, type ConfigFile } from "./config-files"
+import {
+  selfPackage,
+  bundle,
+  category,
+  newer,
+  normalize,
+  hasLocalFields,
+  sharedSettings,
+  type ConfigFile,
+} from "./config-files"
 
 type Ref = ConfigFile | null
 export const equivalent = (a: Ref, b: Ref) => same(a, b) && a?.version === b?.version
@@ -45,6 +54,17 @@ export async function choose(
   const here = { file: local, data: bytes },
     there = { file: remote }
   const picked = matches(input, decision) ? decision : undefined
+  if (path === selfPackage) {
+    check(local)
+    if (!remote || equivalent(local, remote)) return here
+    const diff = newer(local.version!, remote.version!)
+    if (diff > 0) return here
+    if (!diff)
+      return conflict("Different Obsync builds at the same version. Install a newer release manually.")
+    if (approveCode && picked?.choice !== "remote")
+      return { ...conflict("Approve Obsync update for next restart"), approval: true }
+    return there
+  }
   if (picked?.choice === "local") return here
   if (picked?.choice === "remote") return there
   const custom = async (data: Bytes) => ({
@@ -79,9 +99,16 @@ export async function choose(
     if (parts.every((p) => typeof p === "string")) return custom(utf(parts.join("")))
     return { ...conflict("Overlapping CSS edits"), parts }
   }
-  const original = b === null ? undefined : JSON.parse(b)
+  // Older history can contain device-local fields. Remove them before
+  // comparing three-way inputs, including conflict choices.
+  const parse = (text: string) => {
+    if (!hasLocalFields(path)) return JSON.parse(text)
+    const shared = sharedSettings(path, utf(text))
+    return shared ? JSON.parse(decode(shared)) : {}
+  }
+  const original = b === null ? undefined : parse(b)
   const left = JSON.parse(l),
-    right = JSON.parse(r)
+    right = parse(r)
   if (
     (path === "community-plugins.json" || path === "core-plugins.json") &&
     Array.isArray(left) &&

@@ -1,7 +1,7 @@
 {
   "id": "obsync",
   "name": "Obsync",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "minAppVersion": "1.11.4",
   "description": "Sync notes, attachments, settings and plugins through your encrypted relay. Review conflicts and recover earlier versions.",
   "author": "Obsync contributors",

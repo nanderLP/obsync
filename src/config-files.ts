@@ -60,6 +60,7 @@ export const roots = [
   "community-plugins.json",
   ...coreFiles,
 ]
+export const selfPackage = "plugins/obsync/package"
 export const pluginId = (id: string) =>
   /^[a-zA-Z0-9_-]+$/.test(id) && validPath(id) && canonical(id) !== "obsync"
 export function category(path: string): Category | undefined {
@@ -95,8 +96,8 @@ export const members = (path: string) => {
     : ["manifest.json", "theme.css"]
   return names.map((name) => prefix + name)
 }
-export function validateConfig({ path, file }: ConfigChange) {
-  check(category(path), "Unsupported configuration path")
+export function validateConfig({ path, file }: ConfigChange, update = false) {
+  check(update ? path === selfPackage && file : category(path), "Unsupported configuration path")
   if (!file) return
   validate({ id: "0".repeat(32), file })
   check(file.path === path && file.size <= 64 * 1024 * 1024, "Invalid configuration entry")
@@ -107,7 +108,10 @@ export function manifest(path: string, text: string) {
   const info = JSON.parse(text)
   check(info && typeof info.version === "string" && !!info.version, "Invalid manifest version")
   if (path.startsWith("plugins/")) {
-    check(info.id === path.split("/")[1] && pluginId(info.id), "Plugin folder and manifest ID differ")
+    check(
+      info.id === path.split("/")[1] && (pluginId(info.id) || path === selfPackage),
+      "Plugin folder and manifest ID differ",
+    )
     check(info.isDesktopOnly === undefined || typeof info.isDesktopOnly === "boolean")
   }
   check(info.minAppVersion === undefined || typeof info.minAppVersion === "string")
@@ -150,4 +154,36 @@ export function normalize(path: string, bytes: Bytes) {
     value = [...new Set(value)].sort()
   }
   return utf(serialize(value))
+}
+
+// Rules are shared by all clients. Never let a paired device supply the policy.
+const localFields = new Map<string, string[]>([["plugins/zotflow/data.json", ["viewStates"]]])
+export function hasLocalFields(path: string) {
+  return localFields.has(path)
+}
+function settingsObject(bytes: Bytes) {
+  const value: Value = JSON.parse(decode(bytes))
+  check(value && typeof value === "object" && !Array.isArray(value), "Expected plugin settings object")
+  return value
+}
+
+// A local-only remainder represents absence on the shared side. This avoids
+// republishing a file when a paired device deleted the shared settings.
+export function sharedSettings(path: string, bytes: Bytes): Bytes | null {
+  const fields = localFields.get(path)
+  if (!fields) return normalize(path, bytes)
+  const value = settingsObject(bytes)
+  for (const key of fields) delete value[key]
+  return Object.keys(value).length ? utf(serialize(value)) : null
+}
+export function localSettings(path: string, incoming: Bytes | null, current: Bytes | null) {
+  const fields = localFields.get(path)
+  if (!fields) return incoming && normalize(path, incoming)
+  const value = incoming ? settingsObject(incoming) : {}
+  const local = current ? settingsObject(current) : {}
+  for (const key of fields) {
+    delete value[key]
+    if (Object.prototype.hasOwnProperty.call(local, key)) value[key] = local[key]
+  }
+  return Object.keys(value).length ? utf(serialize(value)) : null
 }

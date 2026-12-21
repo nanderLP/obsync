@@ -5,7 +5,8 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { setTimeout as sleep } from "node:timers/promises"
 import { setup } from "./helpers"
-import { randomId } from "../src/crypto"
+import * as fs from "node:fs/promises"
+import { digest, randomId } from "../src/crypto"
 
 async function until(condition: () => boolean | Promise<boolean>, timeout = 2500) {
   const deadline = Date.now() + timeout
@@ -105,6 +106,7 @@ test("bundle loads, reconnects, and syncs two filesystem vaults through Vault.pr
   new Function("module", "require", "window", "document", "WebSocket", src)(
     exports,
     (name: string) => {
+      if (name === "fs/promises") return fs
       assert.equal(name, "obsidian")
       return host
     },
@@ -122,6 +124,7 @@ test("bundle loads, reconnects, and syncs two filesystem vaults through Vault.pr
     const file = (path: string) => join(dir, path)
     const storage = new Map()
     const adapter = {
+      getFullPath: file,
       async list(path: string) {
         const entries = await readdir(file(path), { withFileTypes: true })
         const paths = (dir: boolean) =>
@@ -334,6 +337,23 @@ test("bundle loads, reconnects, and syncs two filesystem vaults through Vault.pr
   await a.adapter.write(".obsidian/community-plugins.json", '["obsync","linter"]')
   await b.adapter.mkdir(".obsidian")
   await b.adapter.write(".obsidian/community-plugins.json", '["obsync"]')
+  const self = ".obsidian/plugins/obsync/"
+  await b.adapter.mkdir(".obsidian/plugins")
+  for (const [vault, version] of [
+    [a, "0.4.2"],
+    [b, "0.4.1"],
+  ] as const) {
+    await vault.adapter.mkdir(self)
+    const code = "// build " + version
+    const styles = "body {}"
+    const obsyncBuild = await digest(JSON.stringify([version, code, styles]))
+    await vault.adapter.write(self + "main.js", code)
+    await vault.adapter.write(self + "styles.css", styles)
+    await vault.adapter.write(
+      self + "manifest.json",
+      JSON.stringify({ id: "obsync", version, obsyncBuild }),
+    )
+  }
   const prefs = { enabled: true, disabled: [], excluded: [], approveCode: false }
   await until(() => !a.p.running && !b.p.running)
   a.p.configure(url, token, key, true, prefs)
@@ -347,6 +367,12 @@ test("bundle loads, reconnects, and syncs two filesystem vaults through Vault.pr
     "obsync",
   ])
   assert.equal(await b.adapter.read(".obsidian/plugins/linter/main.js"), "// test")
+  await until(
+    async () => JSON.parse(await b.adapter.read(self + "manifest.json")).version === "0.4.2",
+    12000,
+  )
+  assert.equal(await b.adapter.read(self + "main.js"), "// build 0.4.2")
+  assert.equal(await c.adapter.exists(self + "manifest.json"), false)
   assert.equal(await c.adapter.exists(".obsidian/plugins/linter/main.js"), false)
   await c.adapter.write("after-config.md", "note only")
   c.handlers.create({ path: "after-config.md" })

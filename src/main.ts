@@ -221,7 +221,7 @@ export default class Obsync extends Plugin {
     this.due = Infinity
     this.running = true
     let latest: Progress = { phase: "Preparing sync" }
-    this.setStatus(describeProgress(latest), latest)
+    if (force || decision) this.setStatus(describeProgress(latest), latest)
     // Sample the latest event so large scans don't redraw the UI for every file.
     this.progressTimer = setInterval(() => {
       if (active() && this.progress !== latest) this.setStatus(describeProgress(latest), latest)
@@ -278,12 +278,12 @@ export default class Obsync extends Plugin {
       )
       if (!active()) return
       this.moves.splice(0, moves.length)
-      this.app.saveLocalStorage(movesKey, this.moves)
+      if (moves.length) this.app.saveLocalStorage(movesKey, this.moves)
       if (this.configuration) {
         latest = { phase: "Checking settings and plugins" }
         try {
           if (recoveryError) throw recoveryError
-          const config = await this.configuration.sync(decision, force)
+          const config = await this.configuration.sync(decision, force, this.engine.head)
           if (!active()) return
           report.conflicts.push(...config.conflicts)
           report.waiting ||= config.waiting
@@ -297,7 +297,13 @@ export default class Obsync extends Plugin {
           this.restart ||= config.restart
           if (this.restart && !this.restartNotified && !config.waiting) {
             this.restartNotified = true
-            new Notice("Obsync · Settings updated. Restart Obsidian to load all changes.", 7000)
+            const version = this.configuration.stagedVersion
+            new Notice(
+              version
+                ? "Obsync " + version + " ready. Restart Obsidian to load the update."
+                : "Obsync · Settings updated. Restart Obsidian to load all changes.",
+              7000,
+            )
           }
         } catch (e) {
           if (!(e instanceof Retry)) throw e
@@ -483,7 +489,7 @@ class Settings extends PluginSettingTab {
     new Setting(root)
       .setName("Sync settings and plugins")
       .setDesc(
-        "Trust paired devices to install, update and enable plugin code here. Settings may contain secrets and remain in encrypted history. Workspaces and Obsync stay local.",
+        "Trust paired devices to install, update and enable plugin code here. Settings may contain secrets and remain in encrypted history. Includes newer Obsync releases for the next restart. Workspaces, ZotFlow reading positions and connection details stay local.",
       )
       .addToggle((t) =>
         t.setValue(prefs.enabled).onChange((v) => {
@@ -510,7 +516,9 @@ class Settings extends PluginSettingTab {
       )
     new Setting(options)
       .setName("Excluded plugin IDs")
-      .setDesc("Comma-separated folder names. Their code, enabled state and settings stay local.")
+      .setDesc(
+        "Comma-separated folder names. Add obsync to opt out of self-updates. Excluded plugins stay local.",
+      )
       .addText((t) =>
         t.setValue(prefs.excluded.join(", ")).onChange((s) => {
           prefs.excluded = s

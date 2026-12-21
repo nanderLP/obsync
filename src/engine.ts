@@ -45,6 +45,9 @@ export class Engine {
     private journal: Journal,
     private now = () => Date.now(),
   ) {}
+  get head() {
+    return this.state?.head
+  }
   get sequence() {
     return this.state?.head.seq ?? -1
   }

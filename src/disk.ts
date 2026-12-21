@@ -1,3 +1,4 @@
+import { nextAudit } from "./audit"
 import { type Bytes, type Keys, randomId } from "./crypto"
 import { type FileRef, canonical, check, content, describe, same, validPath } from "./model"
 import type { Operation } from "./state"
@@ -6,7 +7,7 @@ import type { Remote } from "./remote"
 export type Listing = { path: string; stamp: string }
 export class Unsaved extends Error {}
 export interface Disk {
-  children?(path: string): Promise<{files: string[]; folders: string[]}>
+  children?(path: string): Promise<{ files: string[]; folders: string[] }>
   stamp?(path: string): Promise<string | null>
   editing?(): ReadonlySet<string>
   list(dirty?: ReadonlySet<string>, found?: (count: number) => void): Promise<Listing[]>
@@ -14,6 +15,7 @@ export interface Disk {
   // All destinations must be absent. Paths include private recovery paths.
   move(from: string, to: string): Promise<void>
   write(path: string, data: Bytes): Promise<void>
+  replace?(path: string, before: Bytes, after: Bytes): Promise<void>
   processText?(path: string, oldData: Bytes, newData: Bytes): Promise<boolean>
 }
 export async function inspect(disk: Disk, keys: Keys, path: string) {
@@ -21,9 +23,11 @@ export async function inspect(disk: Disk, keys: Keys, path: string) {
   return bytes === null ? null : { file: await describe(keys, path, bytes), bytes }
 }
 
+type Cached = { stamp: string; file: FileRef; audit: number }
 export class Scanner {
-  private cache = new Map<string, { stamp: string; file: FileRef }>()
-  private fullAt = 0
+  constructor(private now = Date.now) {}
+  private cache = new Map<string, Cached>()
+  private fresh = true
   private dirty = new Set<string>()
   invalidate(path: string) {
     this.dirty.add(path)
@@ -36,8 +40,9 @@ export class Scanner {
     scanning?: (done: number, total: number, path: string) => void,
   ) {
     const files = new Map<string, FileRef>()
-    const next = new Map<string, { stamp: string; file: FileRef }>()
-    const full = force || Date.now() >= this.fullAt
+    const next = new Map<string, Cached>()
+    const full = force || this.fresh
+    const now = this.now()
     const dirty = this.dirty
     this.dirty = new Set()
     try {
@@ -49,24 +54,31 @@ export class Scanner {
         check(!files.has(key), "Case or Unicode collision: " + path)
         const cached = this.cache.get(path)
         let file = cached?.file
-        if (!cached || full || dirty.has(path) || stamp !== cached.stamp)
-          file = (await inspect(disk, keys, path))?.file
+        const refresh =
+          !cached || full || dirty.has(path) || stamp !== cached.stamp || now >= cached.audit
+        if (refresh) file = (await inspect(disk, keys, path))?.file
         check(file, "File changed while scanning: " + path)
         files.set(key, file)
-        next.set(path, { file, stamp })
+        next.set(path, refresh ? { file, stamp, audit: nextAudit(path, now) } : cached)
       }
-      if (full) this.fullAt = Date.now() + 15 * 60 * 1000
+      this.fresh = false
       this.cache = next
       return files
     } catch (error) {
-      this.fullAt = 0
+      this.fresh = true
       this.cache.clear()
       throw error
     }
   }
 }
 
-export async function verifiedWrite(disk: Disk, keys: Keys, path: string, data: Bytes, expected: FileRef) {
+export async function verifiedWrite(
+  disk: Disk,
+  keys: Keys,
+  path: string,
+  data: Bytes,
+  expected: FileRef,
+) {
   await disk.write(path, data)
   const saved = await inspect(disk, keys, path)
   check(saved && content(saved.file) === content(expected), "Failed to verify staged file")

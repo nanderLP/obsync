@@ -1,5 +1,5 @@
 import { type Keys, type Bytes, digest, utf, decode } from "./crypto"
-import type { ConfigChange } from "./config-files"
+import { selfPackage, type ConfigFile, type ConfigChange } from "./config-files"
 import { BLOCK, type Change, type FileRef, type Head, check, validate } from "./model"
 
 export type Transport = (
@@ -7,7 +7,13 @@ export type Transport = (
   path: string,
   body?: Bytes,
 ) => Promise<{ status: number; data: Bytes }>
-export type Entry = { head: Head; changes: Change[]; time: number; configChanges?: ConfigChange[] }
+export type Entry = {
+  head: Head
+  changes: Change[]
+  time: number
+  configChanges?: ConfigChange[]
+  update?: ConfigFile
+}
 export interface PartialStore {
   read(id: string): Promise<Bytes | null>
   write(id: string, data: Bytes): Promise<void>
@@ -42,7 +48,7 @@ export class Remote {
           row.seq === current.seq + 1 && row.hash === (await digest(row.body)),
           "Broken relay history",
         )
-        const { changes, time, configChanges } = await this.keys.open(
+        const { changes, time, configChanges, update } = await this.keys.open(
           "log:" + row.seq + ":" + current.hash,
           row.body,
         )
@@ -50,7 +56,7 @@ export class Remote {
         changes.forEach(validate)
         current = { seq: row.seq, hash: row.hash }
         progress?.(current.seq - start.seq, tip.seq - start.seq)
-        yield { head: current, changes, time, configChanges }
+        yield { head: current, changes, time, configChanges, update }
       }
       if (current.seq === tip.seq) {
         check(current.hash === tip.hash, "Incorrect relay tip")
@@ -63,7 +69,9 @@ export class Remote {
     const body = await this.keys.seal("log:" + (head.seq + 1) + ":" + head.hash, {
       changes,
       time: Date.now(),
-      configChanges,
+      // 0.3.x rejects Obsync in configChanges. Keep this optional extension separate.
+      configChanges: configChanges?.filter((c) => c.path !== selfPackage),
+      update: configChanges?.find((c) => c.path === selfPackage)?.file,
     })
     const hash = await digest(body)
     const ids = [...new Set([...changes, ...(configChanges ?? [])].flatMap((c) => c.file?.blocks ?? []))]

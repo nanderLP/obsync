@@ -1,6 +1,6 @@
 import type { Editors } from "./editors"
-import { type Vault, requestUrl, normalizePath } from "obsidian"
-import { decode } from "./crypto"
+import { type Vault, Platform, requestUrl, normalizePath } from "obsidian"
+import { decode, randomId } from "./crypto"
 import { type Disk } from "./disk"
 import { check } from "./model"
 import type { PartialStore, Transport } from "./remote"
@@ -89,7 +89,7 @@ export function vaultStorage(vault: Vault, client: string, active: () => boolean
   const disk: Disk = {
     async children(path) {
       ensureCanonical(path)
-      return (await a.exists(path)) ? a.list(path) : {files: [], folders: []}
+      return (await a.exists(path)) ? a.list(path) : { files: [], folders: [] }
     },
     async stamp(path) {
       ensureCanonical(path)
@@ -149,6 +149,32 @@ export function vaultStorage(vault: Vault, client: string, active: () => boolean
       check(!(await a.exists(path)), "Destination in use: " + path)
       guard()
       await a.writeBinary(path, data.buffer)
+    },
+    async replace(path, before, after) {
+      ensureCanonical(path)
+      guard()
+      if (!Platform.isMobile && "getFullPath" in a && typeof a.getFullPath === "function") {
+        // Replace each file by a same-directory rename. A torn main.js
+        // would prevent the plugin from loading its recovery journal.
+        const fs: typeof import("node:fs/promises") = require("fs/promises")
+        const target = a.getFullPath(path)
+        const temp = target + "." + randomId() + ".tmp"
+        await fs.writeFile(temp, after, { flag: "wx" })
+        try {
+          check((await fs.readFile(target)).equals(before), "Obsync files changed while updating")
+          guard()
+          await fs.rename(temp, target)
+        } catch (e) {
+          await fs.unlink(temp).catch(() => {})
+          throw e
+        }
+        return
+      }
+      await a.process(path, (current) => {
+        guard()
+        check(current === decode(before), "Obsync files changed while updating")
+        return decode(after)
+      })
     },
     async processText(path, oldData, newData) {
       const file = vault.getFileByPath(path)
