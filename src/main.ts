@@ -1,26 +1,52 @@
 import { Editors } from "./editors"
 import { LiveUpdates } from "./live"
-import { Notice, Plugin, PluginSettingTab, Setting, type TAbstractFile } from "obsidian"
+import {
+  Platform,
+  requireApiVersion,
+  Notice,
+  Plugin,
+  PluginSettingTab,
+  Setting,
+  type TAbstractFile,
+} from "obsidian"
 import { Keys, randomId } from "./crypto"
-import { Engine } from "./engine"
+import { Engine, type Progress } from "./engine"
 import { endpoint, transport, vaultStorage } from "./obsidian"
 import type { Conflict, Decision, Rename } from "./plan"
-import { Remote } from "./remote"
+import { ConfigSync } from "./config"
+import { categories, defaults, type Preferences, type Category } from "./config-files"
+import { Remote, Retry } from "./remote"
 import { History, Review, message } from "./review"
 import { Journal } from "./state"
 import { check } from "./model"
 
-type Config = { url: string; client: string; enabled: boolean }
+type Config = { url: string; client: string; enabled: boolean; preferences?: Preferences }
 const localKey = "obsync-config-v1",
   movesKey = "obsync-moves-v1"
+
+function describeProgress({ phase, done, total, unit = "files" }: Progress) {
+  if (done === undefined) return phase + "…"
+  const count = total === undefined ? String(done) : done + "/" + total
+  const label = (total ?? done) === 1 ? unit.slice(0, -1) : unit
+  return phase + " " + count + " " + label
+}
+
 export default class Obsync extends Plugin {
   config!: Config
   status = "Set up sync"
   private badge!: HTMLElement
+  private tab!: Settings
+  progress?: Progress
   private engine?: Engine
+  private configuration?: ConfigSync
+  private restart = false
+  private restartNotified = false
+  private invalid: string[] = []
+  private deferred: string[] = []
   private moves: Rename[] = []
   private conflicts: Conflict[] = []
   private timer?: number
+  private progressTimer?: ReturnType<typeof setInterval>
   private running = false
   private ready = false
   private due = Infinity
@@ -43,7 +69,8 @@ export default class Obsync extends Plugin {
     this.badge.addClass("obsync-status")
     this.badge.onclick = () => this.review()
     this.setStatus(this.config.enabled ? "Starting" : this.config.url ? "Paused" : "Set up sync")
-    this.addSettingTab(new Settings(this))
+    this.tab = new Settings(this)
+    this.addSettingTab(this.tab)
     this.addCommand({ id: "run", name: "Sync now and check all files", callback: () => this.manual() })
     this.addCommand({ id: "review", name: "Review changes", callback: () => this.review() })
     this.addCommand({ id: "history", name: "Recover a version", callback: () => this.history() })
@@ -94,6 +121,7 @@ export default class Obsync extends Plugin {
   }
   onunload() {
     this.live?.stop()
+    clearInterval(this.progressTimer)
     this.epoch = -1
     this.ready = false
     window.clearTimeout(this.timer)
@@ -102,7 +130,13 @@ export default class Obsync extends Plugin {
   secret(which: string) {
     return this.app.secretStorage.getSecret("obsync-" + this.config.client + "-" + which) ?? ""
   }
-  configure(url: string, token: string, key: string, enabled: boolean) {
+  configure(
+    url: string,
+    token: string,
+    key: string,
+    enabled: boolean,
+    preferences = this.config.preferences,
+  ) {
     check(!this.running, "A sync is running. Try saving again shortly.")
     url = endpoint(url.trim())
     token = token.trim()
@@ -118,10 +152,13 @@ export default class Obsync extends Plugin {
     const prefix = "obsync-" + this.config.client + "-"
     this.app.secretStorage.setSecret(prefix + "token", token)
     this.app.secretStorage.setSecret(prefix + "key", key)
-    this.config = { ...this.config, url, enabled }
+    this.config = { ...this.config, url, enabled, preferences }
     this.app.saveLocalStorage(localKey, this.config)
     this.epoch++
     this.engine = undefined
+    this.configuration = undefined
+    this.invalid = []
+    this.deferred = []
     this.conflicts = []
     this.failures = 0
     window.clearTimeout(this.timer)
@@ -139,7 +176,8 @@ export default class Obsync extends Plugin {
     if (!token) return
     this.live = new LiveUpdates(endpoint(this.config.url), token, (seq) => {
       // A hint cannot advance the cursor. Only verified HTTP history can.
-      if (seq <= (this.engine?.sequence ?? -1)) return
+      if (seq <= (this.engine?.sequence ?? -1) && seq <= (this.configuration?.sequence ?? Infinity))
+        return
       if (this.running) this.pendingTip = Math.max(seq, this.pendingTip)
       else this.schedule(20)
     })
@@ -156,9 +194,11 @@ export default class Obsync extends Plugin {
     }
     if (active()) this.schedule(0)
   }
-  private setStatus(text: string) {
+  private setStatus(text: string, progress?: Progress) {
     this.status = text
+    this.progress = progress
     this.badge.setText("Obsync · " + text)
+    this.tab?.refreshStatus()
   }
   private schedule(delay: number) {
     if (!this.ready || !this.config.enabled) return
@@ -180,7 +220,12 @@ export default class Obsync extends Plugin {
     window.clearTimeout(this.timer)
     this.due = Infinity
     this.running = true
-    this.setStatus("Syncing…")
+    let latest: Progress = { phase: "Preparing sync" }
+    this.setStatus(describeProgress(latest), latest)
+    // Sample the latest event so large scans don't redraw the UI for every file.
+    this.progressTimer = setInterval(() => {
+      if (active() && this.progress !== latest) this.setStatus(describeProgress(latest), latest)
+    }, 150)
     let delay = 30000
     try {
       if (!this.engine) {
@@ -196,13 +241,69 @@ export default class Obsync extends Plugin {
           new Remote(keys, transport(this.config.url, this.secret("token"), active), partials),
           new Journal(keys, slots),
         )
+        if (this.config.preferences?.enabled) {
+          const vault = this.app.vault
+          const configSlots = vaultStorage(
+            vault,
+            this.config.client + "-config-" + encodeURIComponent(vault.configDir),
+            active,
+            this.editors,
+          ).slots
+          this.configuration = new ConfigSync(
+            disk,
+            this.engine.relay,
+            configSlots,
+            { root: vault.configDir, mobile: Platform.isMobile, supports: requireApiVersion },
+            this.config.preferences,
+          )
+        }
+      }
+      // Local package recovery can finish offline. If the configuration
+      // directory is temporarily unwritable, note sync must still run.
+      let recoveryError: unknown
+      try {
+        if (await this.configuration?.recover()) this.restart = true
+      } catch (e) {
+        recoveryError = e
       }
       if (force && !decision) await this.editors.flush(active)
       const moves = this.moves.slice()
-      const report = await this.engine.sync(moves, decision, force)
+      const report = await this.engine.sync(
+        moves,
+        decision?.conflict.config ? undefined : decision,
+        force,
+        (event) => {
+          latest = event
+        },
+      )
       if (!active()) return
       this.moves.splice(0, moves.length)
       this.app.saveLocalStorage(movesKey, this.moves)
+      if (this.configuration) {
+        latest = { phase: "Checking settings and plugins" }
+        try {
+          if (recoveryError) throw recoveryError
+          const config = await this.configuration.sync(decision, force)
+          if (!active()) return
+          report.conflicts.push(...config.conflicts)
+          report.waiting ||= config.waiting
+          report.resolved ||= config.resolved
+          if (config.exclude && this.config.preferences) {
+            this.config.preferences.excluded.push(config.exclude)
+            this.app.saveLocalStorage(localKey, this.config)
+          }
+          this.invalid = config.invalid
+          this.deferred = config.deferred
+          this.restart ||= config.restart
+          if (this.restart && !this.restartNotified && !config.waiting) {
+            this.restartNotified = true
+            new Notice("Obsync · Settings updated. Restart Obsidian to load all changes.", 7000)
+          }
+        } catch (e) {
+          if (!(e instanceof Retry)) throw e
+          report.waiting = true
+        }
+      }
       if (report.conflicts.length && !this.conflicts.length && !force)
         new Notice(
           "Obsync · Open Review changes to resolve " + report.conflicts.length + " file(s).",
@@ -212,8 +313,21 @@ export default class Obsync extends Plugin {
       if (report.recovered)
         new Notice("Obsync rebuilt damaged local state. Check for files that need review.", 9000)
       if (report.conflicts.length) this.setStatus(report.conflicts.length + " to review")
+      else if (report.deferred)
+        this.setStatus(
+          "Continuing · " + report.deferred + (report.deferred === 1 ? " file" : " files") + " pending",
+        )
+      else if (this.invalid.length) this.setStatus("Check invalid settings · " + this.invalid[0])
+      else if (this.deferred.length && !report.waiting)
+        this.setStatus("Waiting for matching plugin version · " + this.deferred[0])
       else
-        this.setStatus(report.waiting ? "Checking changes" : "Synced " + new Date().toLocaleTimeString())
+        this.setStatus(
+          report.waiting
+            ? "Checking changes"
+            : "Synced " +
+                new Date().toLocaleTimeString() +
+                (this.restart ? " · Restart to apply settings" : ""),
+        )
       if (report.waiting) delay = 3500
       this.failures = 0
       if (decision && !report.resolved)
@@ -226,6 +340,7 @@ export default class Obsync extends Plugin {
       if (force || this.failures === 1) new Notice("Obsync · " + message(e), 7000)
       throw e
     } finally {
+      clearInterval(this.progressTimer)
       this.running = false
       if (!this.failures && this.pendingTip > (this.engine?.sequence ?? -1)) delay = 0
       this.pendingTip = -1
@@ -264,22 +379,47 @@ export default class Obsync extends Plugin {
 }
 
 class Settings extends PluginSettingTab {
+  private summary?: Setting
+  private meter?: HTMLProgressElement
+  private detail?: HTMLElement
   constructor(private owner: Obsync) {
     super(owner.app, owner)
+  }
+  refreshStatus() {
+    if (!this.summary || !this.meter || !this.detail) return
+    const { status, progress } = this.owner
+    this.summary.setName(status).setDesc(this.owner.connection())
+    this.meter.hidden = !progress
+    this.meter.setAttribute("aria-label", status)
+    if (progress?.total) {
+      this.meter.max = progress.total
+      this.meter.value = progress.done ?? 0
+    } else this.meter.removeAttribute("value")
+    this.detail.hidden = !progress?.path
+    this.detail.setText(progress?.path ?? "")
+  }
+  hide() {
+    this.summary = undefined
+    this.meter = undefined
+    this.detail = undefined
+    super.hide()
   }
   display() {
     const root = this.containerEl,
       p = this.owner
     root.empty()
     let { url, enabled } = p.config
+    const saved = p.config.preferences ?? defaults()
+    const prefs = { ...saved, disabled: [...saved.disabled], excluded: [...saved.excluded] }
     let token = p.secret("token"),
       key = p.secret("key")
-    new Setting(root)
-      .setName(p.status)
-      .setDesc(p.connection())
+    this.summary = new Setting(root)
       .addButton((b) => b.setButtonText("Sync now").onClick(() => p.manual()))
       .addButton((b) => b.setButtonText("Review").onClick(() => p.review()))
       .addButton((b) => b.setButtonText("History").onClick(() => p.history()))
+    this.meter = root.createEl("progress", { cls: "obsync-progress" })
+    this.detail = root.createDiv({ cls: "obsync-current-file" })
+    this.refreshStatus()
     new Setting(root)
       .setName("Relay URL")
       .setDesc("Use a separate relay for each vault.")
@@ -341,6 +481,45 @@ class Settings extends PluginSettingTab {
         }),
       )
     new Setting(root)
+      .setName("Sync settings and plugins")
+      .setDesc(
+        "Trust paired devices to install, update and enable plugin code here. Settings may contain secrets and remain in encrypted history. Workspaces and Obsync stay local.",
+      )
+      .addToggle((t) =>
+        t.setValue(prefs.enabled).onChange((v) => {
+          prefs.enabled = v
+        }),
+      )
+    const options = root.createEl("details")
+    options.createEl("summary", { text: "Customize settings sync on this device" })
+    for (const key of Object.keys(categories) as Category[]) {
+      new Setting(options).setName(categories[key]).addToggle((t) =>
+        t.setValue(!prefs.disabled.includes(key)).onChange((v) => {
+          prefs.disabled = prefs.disabled.filter((k) => k !== key)
+          if (!v) prefs.disabled.push(key)
+        }),
+      )
+    }
+    new Setting(options)
+      .setName("Approve plugin installations and updates individually")
+      .setDesc("When off, incoming compatible plugin releases install automatically.")
+      .addToggle((t) =>
+        t.setValue(prefs.approveCode).onChange((v) => {
+          prefs.approveCode = v
+        }),
+      )
+    new Setting(options)
+      .setName("Excluded plugin IDs")
+      .setDesc("Comma-separated folder names. Their code, enabled state and settings stay local.")
+      .addText((t) =>
+        t.setValue(prefs.excluded.join(", ")).onChange((s) => {
+          prefs.excluded = s
+            .split(",")
+            .map((id) => id.trim().toLowerCase())
+            .filter(Boolean)
+        }),
+      )
+    new Setting(root)
       .setDesc("Back up the vault before connecting. First sync combines files from both sides.")
       .addButton((b) =>
         b
@@ -348,7 +527,7 @@ class Settings extends PluginSettingTab {
           .setCta()
           .onClick(() => {
             try {
-              p.configure(url, token, key, enabled)
+              p.configure(url, token, key, enabled, prefs)
               this.display()
               new Notice("Obsync settings saved")
             } catch (e) {

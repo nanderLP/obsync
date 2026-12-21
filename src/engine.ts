@@ -12,13 +12,24 @@ import {
   genesis,
 } from "./model"
 import { match, plan, stillMatches, type Conflict, type Decision, type Rename, type Plan } from "./plan"
+import { validateConfig } from "./config-files"
 import { Remote, Retry } from "./remote"
 import { Journal, type State, type Operation } from "./state"
+
+export type Progress = {
+  phase: string
+  done?: number
+  total?: number
+  unit?: "files" | "blocks" | "revisions"
+  path?: string
+}
+type Notify = (progress: Progress) => void
 
 export interface Report {
   conflicts: Conflict[]
   updated: number
   waiting: boolean
+  deferred: number
   recovered: boolean
   resolved: boolean
 }
@@ -41,13 +52,18 @@ export class Engine {
     this.scanner.invalidate(path)
   }
 
-  async sync(moves: Rename[] = [], decision?: Decision, force = false): Promise<Report> {
+  async sync(
+    moves: Rename[] = [],
+    decision?: Decision,
+    force = false,
+    notify?: Notify,
+  ): Promise<Report> {
     check(!this.busy, "Sync already running")
     this.busy = true
     try {
       for (let attempt = 0; ; attempt++) {
         try {
-          return await this.run(moves, decision, force)
+          return await this.run(moves, decision, force, notify)
         } catch (e) {
           this.state = undefined
           if (!(e instanceof Retry) || attempt >= 3) throw e
@@ -59,15 +75,29 @@ export class Engine {
     }
   }
 
-  private async apply(state: State, prepared = new Map<string, Bytes>()) {
+  private async apply(state: State, notify?: Notify, prepared = new Map<string, Bytes>()) {
     let changed = false
-    for (const op of state.pending!.operations) {
-      const applied = await applyOperation(this.disk, this.relay, op, prepared.get(op.id)).catch(
-        (error) => {
-          if (error instanceof Unsaved) return false
-          throw error
-        },
-      )
+    const operations = state.pending!.operations
+    for (const [done, op] of operations.entries()) {
+      const path = (op.after ?? op.before)?.path
+      const total = operations.length
+      notify?.({ phase: "Applying", done, total, path })
+      const download = (block: number, blocks: number) =>
+        notify?.(
+          blocks > 1
+            ? { phase: "Downloading", done: block, total: blocks, unit: "blocks", path }
+            : { phase: "Downloading", done, total, path },
+        )
+      const applied = await applyOperation(
+        this.disk,
+        this.relay,
+        op,
+        prepared.get(op.id),
+        download,
+      ).catch((error) => {
+        if (error instanceof Unsaved) return false
+        throw error
+      })
       if (applied) {
         set(state.base, op.id, op.after)
         delete state.links[op.id]
@@ -79,25 +109,30 @@ export class Engine {
       }
     }
     delete state.pending
+    notify?.({ phase: "Saving sync state" })
     await this.journal.save(state)
     return changed
   }
 
-  private async run(moves: Rename[], decision: Decision | undefined, force: boolean) {
+  private async run(moves: Rename[], decision: Decision | undefined, force: boolean, notify?: Notify) {
+    notify?.({ phase: "Loading sync state" })
     const state = (this.state ??= await this.journal.load())
     if (state.pending)
       for (const op of state.pending.operations) await finishSwap(this.disk, this.relay.keys, op)
     const previous = state.head
     const receipt = state.pending?.receipt
     let acknowledged = !receipt
-    for await (const entry of this.relay.pull(previous)) {
+    notify?.({ phase: "Checking relay" })
+    const history = (done: number, total: number) =>
+      notify?.({ phase: "Reading history", done, total, unit: "revisions" })
+    for await (const entry of this.relay.pull(previous, history)) {
       if (entry.head.seq === previous.seq + 1 && entry.head.hash === receipt) acknowledged = true
       for (const { id, file } of entry.changes) set(state.remote, id, file)
       state.head = entry.head
     }
     uniquePaths(state.remote)
     if (state.pending) {
-      if (acknowledged) await this.apply(state)
+      if (acknowledged) await this.apply(state, notify)
       else {
         delete state.pending
         await this.journal.save(state)
@@ -105,12 +140,21 @@ export class Engine {
       force = true
     }
 
-    const listing = await this.scanner.scan(this.disk, this.relay.keys, force)
+    notify?.({ phase: "Finding files" })
+    const listing = await this.scanner.scan(
+      this.disk,
+      this.relay.keys,
+      force,
+      (done) => notify?.({ phase: "Found", done }),
+      (done, total, path) => notify?.({ phase: "Scanning", done, total, path }),
+    )
+    notify?.({ phase: "Comparing files" })
     const triples = match(state.base, state.remote, listing, moves, state.links)
     const report: Report = {
       conflicts: [],
       updated: 0,
       waiting: false,
+      deferred: 0,
       recovered: this.journal.recovered,
       resolved: false,
     }
@@ -128,7 +172,7 @@ export class Engine {
       triples.sort(
         (a, b) => Number(b.id === decision.conflict.id) - Number(a.id === decision.conflict.id),
       )
-    for (const t of triples) {
+    for (const [index, t] of triples.entries()) {
       if (editing && [t.local, t.base, t.remote].some((f) => f && editing.has(f.path))) {
         report.waiting = true
         continue
@@ -144,6 +188,12 @@ export class Engine {
         }
       } else this.missing.delete(t.id)
       if (same(t.local, t.base) && same(t.remote, t.base)) continue
+      notify?.({
+        phase: "Comparing",
+        done: index,
+        total: triples.length,
+        path: (t.local ?? t.remote ?? t.base)?.path,
+      })
       const cached = this.reviews.get(t.id)
       const result =
         cached && stillMatches(t, cached) && decision?.conflict.id !== t.id
@@ -157,6 +207,11 @@ export class Engine {
       blockCount += result.result?.blocks.length ?? 0
       if (plans.length && (plans.length >= 512 || blockCount > 12000)) {
         report.waiting = true
+        // The rest of the vault may include unchanged files from previous batches.
+        for (let i = index; i < triples.length; i++) {
+          const { base, local, remote } = triples[i]
+          if (!same(local, base) || !same(remote, base)) report.deferred++
+        }
         break
       }
       if (decision && stillMatches(t, decision.conflict)) report.resolved = true
@@ -217,35 +272,58 @@ export class Engine {
       this.journal.recovered = false
       return report
     }
+    notify?.({ phase: "Checking for missing blocks" })
     const missing = await this.relay.missing(uploads.flatMap((p) => p.result!.blocks))
+    const total = missing.size
     for (const { result, local, data } of uploads) {
-      await this.relay.upload(result!, missing, async () => {
-        if (data) return data
-        check(local)
-        const actual = await inspect(this.disk, this.relay.keys, local.path)
-        check(actual && same(actual.file, local), "File changed before upload")
-        return actual.bytes
-      })
+      const uploaded = () =>
+        notify?.({
+          phase: "Uploading",
+          done: total - missing.size,
+          total,
+          unit: "blocks",
+          path: result!.path,
+        })
+      if (missing.size) uploaded()
+      await this.relay.upload(
+        result!,
+        missing,
+        async () => {
+          if (data) return data
+          check(local)
+          const actual = await inspect(this.disk, this.relay.keys, local.path)
+          check(actual && same(actual.file, local), "File changed before upload")
+          return actual.bytes
+        },
+        uploaded,
+      )
     }
     check(!missing.size)
+    notify?.({ phase: "Saving sync state" })
     const commit = changes.length ? await this.relay.prepare(state.head, changes) : undefined
     state.pending = { receipt: commit?.hash, operations }
     await this.journal.save(state)
     if (commit) {
+      notify?.({ phase: "Publishing changes" })
       await commit.publish()
       state.head = { seq: state.head.seq + 1, hash: commit.hash }
       state.remote = next
     }
-    report.waiting = (await this.apply(state, prepared)) || report.waiting
+    report.waiting = (await this.apply(state, notify, prepared)) || report.waiting
     this.journal.recovered = false
     report.updated = operations.length
     return report
   }
 
   async history() {
-    const versions: { file: FileRef; time: number; seq: number }[] = []
-    for await (const { changes, time, head } of this.relay.pull(genesis()))
+    const versions: { file: FileRef; time: number; seq: number; config?: boolean }[] = []
+    for await (const { changes, configChanges, time, head } of this.relay.pull(genesis())) {
+      for (const change of configChanges ?? []) {
+        validateConfig(change)
+        if (change.file) versions.push({ file: change.file, time, seq: head.seq, config: true })
+      }
       for (const { file } of changes) if (file) versions.push({ file, time, seq: head.seq })
+    }
     return versions.reverse()
   }
 }

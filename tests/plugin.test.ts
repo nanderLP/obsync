@@ -7,8 +7,8 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { setup } from "./helpers"
 import { randomId } from "../src/crypto"
 
-async function until(condition: () => boolean | Promise<boolean>) {
-  const deadline = Date.now() + 2500
+async function until(condition: () => boolean | Promise<boolean>, timeout = 2500) {
+  const deadline = Date.now() + timeout
   while (!(await condition())) {
     if (Date.now() > deadline) assert.fail("Timed out waiting for " + condition)
     await sleep(10)
@@ -24,10 +24,14 @@ test("bundle loads, reconnects, and syncs two filesystem vaults through Vault.pr
   const exports: { exports: any } = { exports: {} }
   const notices: string[] = []
   class Plugin {
+    badgeText = ""
+    settings: any
     addStatusBarItem() {
-      return { setText() {}, addClass() {} }
+      return { setText: (s: string) => (this.badgeText = s), addClass() {} }
     }
-    addSettingTab() {}
+    addSettingTab(tab: any) {
+      this.settings = tab
+    }
     addCommand() {}
     addRibbonIcon() {}
     registerEvent() {}
@@ -51,10 +55,34 @@ test("bundle loads, reconnects, and syncs two filesystem vaults through Vault.pr
     }
   }
   let online = false
+  let pauseUpload = false
   const host = {
     Plugin,
+    Platform: { isMobile: false },
+    requireApiVersion: () => true,
     MarkdownView,
-    PluginSettingTab: class {},
+    PluginSettingTab: class {
+      hide() {}
+    },
+    Setting: class {
+      name = ""
+      setName(name: string) {
+        this.name = name
+        return this
+      }
+      setDesc() {
+        return this
+      }
+      addButton() {
+        return this
+      }
+      addText() {
+        return this
+      }
+      addToggle() {
+        return this
+      }
+    },
     Modal: class {},
     Notice: class {
       constructor(s: string) {
@@ -64,6 +92,7 @@ test("bundle loads, reconnects, and syncs two filesystem vaults through Vault.pr
     normalizePath: (s: string) => s,
     requestUrl: async ({ url, ...options }: any) => {
       if (!online) throw Error("offline")
+      if (pauseUpload && options.method === "PUT") await until(() => !pauseUpload)
       const res = await fetch(url, options)
       return { status: res.status, arrayBuffer: await res.arrayBuffer() }
     },
@@ -88,7 +117,7 @@ test("bundle loads, reconnects, and syncs two filesystem vaults through Vault.pr
     sockets,
   )
   let processed = 0
-  async function vault() {
+  async function vault(PluginClass = exports.exports.default) {
     const dir = await mkdtemp(join(tmpdir(), "obsync-test-"))
     const file = (path: string) => join(dir, path)
     const storage = new Map()
@@ -125,7 +154,7 @@ test("bundle loads, reconnects, and syncs two filesystem vaults through Vault.pr
       handlers[name] = fn
     }
     const open: MarkdownView[] = []
-    const p = new exports.exports.default()
+    const p = new PluginClass()
     p.app = {
       vault: {
         adapter,
@@ -171,10 +200,39 @@ test("bundle loads, reconnects, and syncs two filesystem vaults through Vault.pr
       a.p.live.connected &&
       b.p.live.connected,
   )
+  const tab = a.p.settings
+  let renders = 0
+  const meter = { max: 0, value: 0, hidden: true, setAttribute() {}, removeAttribute() {} }
+  const detail = {
+    text: "",
+    setText(s: string) {
+      this.text = s
+    },
+  }
+  tab.containerEl = {
+    empty: () => renders++,
+    createEl: (tag: string) => (tag === "details" ? { createEl() {} } : meter),
+    createDiv: () => detail,
+  }
+  tab.display()
+  pauseUpload = true
   online = true
   a.p.dom.online()
   b.p.dom.focus()
+  await until(() => a.p.badgeText.includes("Uploading"))
+  assert.equal(tab.summary.name, "Uploading 0/1 block")
+  assert.equal(meter.hidden, false)
+  assert.equal(meter.max, 1)
+  assert.equal(meter.value, 0)
+  assert.equal(detail.text, "note.md")
+  assert.ok(!a.p.badgeText.includes("note.md"))
+  pauseUpload = false
   await until(async () => (await b.adapter.exists("note.md")) && !b.p.running && !a.p.running)
+  assert.match(tab.summary.name, /^Synced /)
+  assert.equal(meter.hidden, true)
+  assert.equal(detail.text, "")
+  assert.equal(renders, 1)
+  tab.hide()
   assert.equal(await b.adapter.read("note.md"), "written offline")
   assert.equal(await b.adapter.exists(".obsidian/private.md"), false)
 
@@ -238,12 +296,63 @@ test("bundle loads, reconnects, and syncs two filesystem vaults through Vault.pr
   // A live connection may be unavailable even while HTTP works. Accelerate
   // only the 30s fallback for this third device.
   blocked = true
-  const c = await vault()
+  const legacy = globalThis.process.env.OBSYNC_LEGACY_BUNDLE
+  let ThirdPlugin = exports.exports.default
+  if (legacy) {
+    const previous: { exports: any } = { exports: {} }
+    new Function("module", "require", "window", "document", "WebSocket", await readFile(legacy, "utf8"))(
+      previous,
+      () => host,
+      {
+        clearTimeout,
+        setTimeout: (fn: () => void, delay: number) => setTimeout(fn, delay === 30000 ? 200 : delay),
+      },
+      {},
+      sockets,
+    )
+    ThirdPlugin = previous.exports.default
+  }
+  const c = await vault(ThirdPlugin)
   await until(async () => (await c.adapter.exists("note.md")) && !c.p.running)
   assert.equal(c.p.connection(), "Polling for updates")
   await a.adapter.write("fresh.md", "fallback")
   a.handlers.create({ path: "fresh.md" })
   await until(async () => (await c.adapter.exists("fresh.md")) && !c.p.running)
   assert.equal(await c.adapter.read("fresh.md"), "fallback")
+  // Exercise the same bundled settings path against real directories. The
+  // third vault remains on note-only sync and must accept the extra log field.
+  await until(() => !a.p.running && !b.p.running)
+  blocked = false
+  await a.adapter.mkdir(".obsidian/plugins")
+  await a.adapter.mkdir(".obsidian/plugins/linter")
+  await a.adapter.write(
+    ".obsidian/plugins/linter/manifest.json",
+    JSON.stringify({ id: "linter", version: "1.0.0" }),
+  )
+  await a.adapter.write(".obsidian/plugins/linter/main.js", "// test")
+  await a.adapter.write(".obsidian/plugins/linter/data.json", '{"trim":true}')
+  await a.adapter.write(".obsidian/community-plugins.json", '["obsync","linter"]')
+  await b.adapter.mkdir(".obsidian")
+  await b.adapter.write(".obsidian/community-plugins.json", '["obsync"]')
+  const prefs = { enabled: true, disabled: [], excluded: [], approveCode: false }
+  await until(() => !a.p.running && !b.p.running)
+  a.p.configure(url, token, key, true, prefs)
+  b.p.configure(url, token, key, true, prefs)
+  await until(
+    async () => (await b.adapter.exists(".obsidian/plugins/linter/data.json")) && !b.p.running,
+    25000,
+  )
+  assert.deepEqual(JSON.parse(await b.adapter.read(".obsidian/community-plugins.json")).sort(), [
+    "linter",
+    "obsync",
+  ])
+  assert.equal(await b.adapter.read(".obsidian/plugins/linter/main.js"), "// test")
+  assert.equal(await c.adapter.exists(".obsidian/plugins/linter/main.js"), false)
+  await c.adapter.write("after-config.md", "note only")
+  c.handlers.create({ path: "after-config.md" })
+  await until(
+    async () =>
+      (await a.adapter.exists("after-config.md")) && (await b.adapter.exists("after-config.md")),
+  )
   assert.ok(!notices.join("").includes(key))
 })

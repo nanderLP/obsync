@@ -63,4 +63,15 @@ input.obsync-path,
 }
 .obsync-status {
   cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+progress.obsync-progress {
+  width: 100%;
+  accent-color: var(--interactive-accent);
+}
+.obsync-current-file {
+  margin-block: 0.3rem 0.8rem;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  overflow-wrap: anywhere;
 }

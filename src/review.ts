@@ -1,11 +1,19 @@
 import { App, Modal, Notice, Setting } from "obsidian"
+import { type ConfigFile, bundle, members, unpack } from "./config-files"
+import type { Picks } from "./json-merge"
 import { type Version } from "./model"
 import type { Conflict, Decision } from "./plan"
 import type { Engine } from "./engine"
 import { randomId } from "./crypto"
 
 const describe = (file: Version) =>
-  file ? file.path + " · " + file.size.toLocaleString() + " bytes" : "Deleted"
+  file
+    ? file.path +
+      ((file as ConfigFile).version ? " · v" + (file as ConfigFile).version : "") +
+      " · " +
+      file.size.toLocaleString() +
+      " bytes"
+    : "Deleted"
 export const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 function action(parent: HTMLElement, label: string, work: () => Promise<void>, primary = false) {
@@ -74,7 +82,41 @@ export class Review extends Modal {
       attr: { "aria-label": "Destination path" },
     })
     path.value = c.path ?? (c.local ?? c.remote)!.path
-    path.hidden = !c.parts
+    path.hidden = !c.parts || !!c.config
+    if (c.issues) {
+      const picks: Picks = Object.create(null)
+      const format = (value: unknown) =>
+        value === undefined ? "(removed)" : JSON.stringify(value, null, 2)
+      for (const issue of c.issues) {
+        const box = root.createDiv({ cls: "obsync-card" })
+        box.createEl("strong", { text: issue.path || "Entire value" })
+        const previous = box.createEl("details")
+        previous.createEl("summary", { text: "Common value" })
+        previous.createEl("pre", { text: format(issue.base) })
+        const cols = box.createDiv({ cls: "obsync-cols" })
+        const label = box.createEl("p", { cls: "obsync-muted" })
+        for (const side of ["local", "remote"] as const) {
+          const col = cols.createDiv()
+          col.createEl("pre", { text: format(issue[side]) })
+          const name = side === "local" ? "this device" : "relay"
+          action(col, "Use " + name, async () => {
+            picks[issue.path] = side
+            box.addClass("is-reviewed")
+            label.setText("Using " + name)
+          })
+        }
+      }
+      action(
+        root,
+        "Save merged settings",
+        async () => {
+          if (c.issues!.some((i) => !picks[i.path]))
+            throw Error("Choose a value for each highlighted setting")
+          await apply({ conflict: c, choice: "custom", picks })
+        },
+        true,
+      )
+    }
     if (c.parts) {
       const choices = new Map<number, string>()
       const total = c.parts.filter((p) => typeof p !== "string").length
@@ -126,7 +168,7 @@ export class Review extends Modal {
       })
       action(
         root,
-        "Save merged note",
+        c.config ? "Save merged CSS" : "Save merged note",
         async () => {
           if (choices.size !== total) throw Error("Resolve each highlighted passage first")
           const text = c
@@ -139,27 +181,42 @@ export class Review extends Modal {
     }
     root.createEl("h4", { text: "Choose an entire version" })
     const buttons = root.createDiv({ cls: "obsync-actions" })
-    action(buttons, c.local ? "Keep this device" : "Confirm deletion here", () =>
-      apply({ conflict: c, choice: "local" }),
+    action(
+      buttons,
+      c.approval ? "Exclude on this device" : c.local ? "Keep this device" : "Confirm deletion here",
+      () => apply({ conflict: c, choice: "local" }),
     )
-    action(buttons, c.remote ? "Use relay" : "Accept relay deletion", () =>
-      apply({ conflict: c, choice: "remote" }),
+    action(
+      buttons,
+      c.approval ? "Install this version" : c.remote ? "Use relay" : "Accept relay deletion",
+      () => apply({ conflict: c, choice: "remote" }),
     )
     if (c.remote && c.local) {
       action(buttons, "Save relay copy separately", async () => {
-        await saveCopy(this.engine, c.remote!)
+        await saveCopy(this.engine, c.remote!, c.config)
       })
     }
     root.createEl("p", {
       cls: "obsync-muted",
-      text: "A full version replaces all changes in this file. Saving a separate copy leaves this review open.",
+      text: c.approval
+        ? "Excluding this plugin leaves other devices unchanged. You can remove the exclusion in settings."
+        : "A full version replaces all changes in this file. Saving a separate copy leaves this review open.",
     })
   }
 }
 
-async function saveCopy(engine: Engine, file: NonNullable<Version>) {
-  const path = "Recovered/" + randomId().slice(0, 8) + "/" + file.path
-  await engine.disk.write(path, await engine.relay.download(file))
+async function saveCopy(engine: Engine, file: NonNullable<Version>, config = false) {
+  const dir = (config ? ".obsync-recovery/" : "Recovered/") + randomId().slice(0, 8) + "/"
+  const path = dir + file.path
+  const bytes = await engine.relay.download(file)
+  if (config && bundle(file.path)) {
+    const { files } = unpack(file.path, bytes)
+    for (const [i, name] of members(file.path).entries())
+      if (files[i]) await engine.disk.write(dir + name, files[i]!)
+    new Notice("Saved package in " + dir)
+    return
+  }
+  await engine.disk.write(path, bytes)
   new Notice("Saved " + path)
 }
 
@@ -189,9 +246,9 @@ export class History extends Modal {
         )
         let offset = 0
         const more = () => {
-          for (const { file, time, seq } of entries.slice(offset, offset + 30)) {
+          for (const { file, time, seq, config } of entries.slice(offset, offset + 30)) {
             new Setting(list)
-              .setName(file.path)
+              .setName((config ? "Settings · " : "") + file.path)
               .setDesc(
                 new Date(time).toLocaleString() +
                   " · #" +
@@ -204,7 +261,7 @@ export class History extends Modal {
                 b.setButtonText("Restore copy").onClick(async () => {
                   b.setDisabled(true)
                   try {
-                    await saveCopy(this.engine, file)
+                    await saveCopy(this.engine, file, config)
                   } catch (e) {
                     new Notice(message(e))
                   } finally {

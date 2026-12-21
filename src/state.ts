@@ -24,21 +24,23 @@ export const emptyState = (): State => ({
 
 // Keep one valid generation through any torn write. Mirror before changing
 // the vault, so either replica is enough to complete an interrupted apply.
-export class Journal {
+export class Checkpoints<T extends { generation: number }> {
   private first = 0
   recovered = false
   constructor(
     private keys: Keys,
     private slots: Slots,
+    private label: string,
+    private empty: () => T,
   ) {}
   async load() {
-    let best: State | undefined
+    let best: T | undefined
     let bad = false
     for (const slot of [0, 1]) {
       const raw = await this.slots.read(slot)
       if (raw === null) continue
       try {
-        const state: State = await this.keys.open("checkpoint:v1", raw)
+        const state: T = await this.keys.open(this.label, raw)
         check(Number.isSafeInteger(state.generation))
         if (!best || best.generation < state.generation) {
           best = state
@@ -49,15 +51,21 @@ export class Journal {
       }
     }
     this.recovered = bad && !best
-    return best ?? emptyState()
+    return best ?? this.empty()
   }
-  async save(state: State) {
+  async save(state: T) {
     state.generation++
-    const raw = await this.keys.seal("checkpoint:v1", state)
+    const raw = await this.keys.seal(this.label, state)
     for (const slot of [this.first, 1 - this.first]) {
       await this.slots.write(slot, raw)
       check((await this.slots.read(slot)) === raw, "Checkpoint write failed")
       this.first = 1 - slot
     }
+  }
+}
+
+export class Journal extends Checkpoints<State> {
+  constructor(keys: Keys, slots: Slots) {
+    super(keys, slots, "checkpoint:v1", emptyState)
   }
 }

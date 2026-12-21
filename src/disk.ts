@@ -6,8 +6,10 @@ import type { Remote } from "./remote"
 export type Listing = { path: string; stamp: string }
 export class Unsaved extends Error {}
 export interface Disk {
+  children?(path: string): Promise<{files: string[]; folders: string[]}>
+  stamp?(path: string): Promise<string | null>
   editing?(): ReadonlySet<string>
-  list(dirty?: ReadonlySet<string>): Promise<Listing[]>
+  list(dirty?: ReadonlySet<string>, found?: (count: number) => void): Promise<Listing[]>
   read(path: string): Promise<Bytes | null>
   // All destinations must be absent. Paths include private recovery paths.
   move(from: string, to: string): Promise<void>
@@ -26,14 +28,22 @@ export class Scanner {
   invalidate(path: string) {
     this.dirty.add(path)
   }
-  async scan(disk: Disk, keys: Keys, force = false) {
+  async scan(
+    disk: Disk,
+    keys: Keys,
+    force = false,
+    found?: (count: number) => void,
+    scanning?: (done: number, total: number, path: string) => void,
+  ) {
     const files = new Map<string, FileRef>()
     const next = new Map<string, { stamp: string; file: FileRef }>()
     const full = force || Date.now() >= this.fullAt
     const dirty = this.dirty
     this.dirty = new Set()
     try {
-      for (const { path, stamp } of await disk.list(full ? undefined : dirty)) {
+      const listing = await disk.list(full ? undefined : dirty, found)
+      for (const { path, stamp } of listing) {
+        scanning?.(files.size, listing.length, path)
         check(validPath(path), "Unsupported vault path: " + path)
         const key = canonical(path)
         check(!files.has(key), "Case or Unicode collision: " + path)
@@ -56,7 +66,7 @@ export class Scanner {
   }
 }
 
-async function verifiedWrite(disk: Disk, keys: Keys, path: string, data: Bytes, expected: FileRef) {
+export async function verifiedWrite(disk: Disk, keys: Keys, path: string, data: Bytes, expected: FileRef) {
   await disk.write(path, data)
   const saved = await inspect(disk, keys, path)
   check(saved && content(saved.file) === content(expected), "Failed to verify staged file")
@@ -81,7 +91,13 @@ export async function finishSwap(disk: Disk, keys: Keys, { before, after, backup
 
 // A concurrent edit leaves the previous baseline intact. The next sync
 // reconciles that edit against the new remote version.
-export async function applyOperation(disk: Disk, remote: Remote, op: Operation, prepared?: Bytes) {
+export async function applyOperation(
+  disk: Disk,
+  remote: Remote,
+  op: Operation,
+  prepared?: Bytes,
+  downloading?: (done: number, total: number) => void,
+) {
   const { before, after, backup } = op
   if (same(before, after)) return true
   const editing = disk.editing?.()
@@ -103,7 +119,7 @@ export async function applyOperation(disk: Disk, remote: Remote, op: Operation, 
   if (after) {
     const staged = await get(stage)
     if (!staged || content(staged.file) !== content(after)) {
-      const bytes = prepared ?? (await remote.download(after, old ?? undefined))
+      const bytes = prepared ?? (await remote.download(after, old ?? undefined, downloading))
       if (before && old && !moved && disk.processText && /\.(md|txt)$/i.test(before.path)) {
         if (!saved) {
           await verifiedWrite(disk, remote.keys, backup, old.bytes, before)

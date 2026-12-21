@@ -87,8 +87,17 @@ export function vaultStorage(vault: Vault, client: string, active: () => boolean
   const stamp = (s: { mtime: number; size: number; ctime: number }) =>
     [s.mtime, s.size, s.ctime].join("/")
   const disk: Disk = {
+    async children(path) {
+      ensureCanonical(path)
+      return (await a.exists(path)) ? a.list(path) : {files: [], folders: []}
+    },
+    async stamp(path) {
+      ensureCanonical(path)
+      const info = await a.stat(path)
+      return info ? stamp(info) : null
+    },
     editing: () => editors.pending(),
-    async list(dirty) {
+    async list(dirty, found) {
       // Events update individual entries. Periodic adapter walks also catch
       // external writes missed by Obsidian's index.
       if (dirty && Date.now() < refresh) {
@@ -116,6 +125,7 @@ export function vaultStorage(vault: Vault, client: string, active: () => boolean
           const stat = await a.stat(path)
           check(stat?.type === "file", "Vault changed during scan")
           result.push({ path, stamp: stamp(stat) })
+          found?.(result.length)
         }
       }
       scans = new Map(result.map((item) => [item.path, item.stamp]))

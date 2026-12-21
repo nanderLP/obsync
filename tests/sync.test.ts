@@ -4,6 +4,57 @@ import { setup, Memory } from "./helpers"
 import { Keys, utf, decode, randomId } from "../src/crypto"
 import { merge } from "../src/merge"
 import { BLOCK, validPath } from "../src/model"
+import type { Progress } from "../src/engine"
+
+test("progress counts distinct uploads and tracks a large download without changing sync", async (t) => {
+  const { a, b } = await setup(t)
+  const events: Progress[] = []
+  const record = (event: Progress) => events.push(event)
+  const data = new Uint8Array(BLOCK * 2 + 1)
+  a.disk.put("large.pdf", data)
+  a.disk.put("copy.pdf", data)
+  await a.sync([], undefined, false, record)
+  const phase = (name: string) => events.filter((event) => event.phase === name)
+  assert.deepEqual(
+    phase("Scanning").map((e) => [e.done, e.total]),
+    [
+      [0, 2],
+      [1, 2],
+    ],
+  )
+  assert.deepEqual(
+    phase("Uploading").map((e) => [e.done, e.total]),
+    [
+      [0, 2],
+      [1, 2],
+      [2, 2],
+    ],
+  )
+  events.length = 0
+  await b.sync([], undefined, false, record)
+  assert.equal(phase("Reading history").at(-1)?.done, 1)
+  assert.deepEqual(
+    phase("Applying").map((e) => [e.done, e.total]),
+    [
+      [0, 2],
+      [1, 2],
+    ],
+  )
+  assert.deepEqual(
+    phase("Downloading")
+      .filter((e) => e.path === "large.pdf")
+      .map((e) => [e.done, e.total]),
+    [
+      [0, 3],
+      [1, 3],
+      [2, 3],
+    ],
+  )
+  assert.deepEqual(b.disk.files.get("large.pdf"), data)
+  events.length = 0
+  await b.sync([], undefined, false, record)
+  assert.equal(phase("Uploading").length + phase("Downloading").length, 0)
+})
 
 test("disjoint changes to the same Markdown line and adjacent lines preserve whitespace", () => {
   assert.equal(
@@ -310,8 +361,12 @@ test("a vault larger than one batch resumes, with dedup and idle metadata-only p
   }
   const a = device(new Memory(), spy)
   for (let i = 0; i < 513; i++) a.disk.put(i + ".md", "identical")
-  assert.ok((await a.sync()).waiting)
-  assert.equal((await a.sync()).updated, 1)
+  const first = await a.sync()
+  assert.ok(first.waiting)
+  assert.equal(first.deferred, 1)
+  const last = await a.sync()
+  assert.equal(last.updated, 1)
+  assert.equal(last.deferred, 0)
   assert.equal(puts, 1)
   assert.equal(gets, 0)
   requests = 0

@@ -12,12 +12,21 @@ import {
 } from "./model"
 import { merge, type Part } from "./merge"
 import { inspect, type Disk } from "./disk"
+import type { Difference, Picks } from "./json-merge"
 import type { Remote } from "./remote"
 
 export type Triple = { id: string; base: Version; local: Version; remote: Version }
-export type Conflict = Triple & { parts?: Part[]; path?: string; reason: string }
+export type Conflict = Triple & {
+  config?: boolean
+  approval?: boolean
+  issues?: Difference[]
+  parts?: Part[]
+  path?: string
+  reason: string
+}
 export type Decision = {
   conflict: Conflict
+  picks?: Picks
   choice: "local" | "remote" | "custom"
   path?: string
   text?: string

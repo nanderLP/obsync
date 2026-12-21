@@ -25,3 +25,14 @@ Run the following on disposable vaults before trusting a release. Record the OS,
 | Test a nearly full device and a large vault. | Check disk use, memory, interaction latency, recovery copies and relay growth. Verify that write failures are visible and recoverable. |
 
 Keep failures and the corresponding encrypted snapshots for investigation. Never share keys, bearer tokens or private vault contents in bug reports.
+
+## Settings and plugin sync
+
+Configuration tests use simulated vaults for JSON conflicts, three restarts without repeat writes, unsupported plugins, approval, removal, staging interruptions, concurrent commits, stale decisions and malformed settings. The filesystem test loads the bundled plugin in two settings-enabled vaults and a third note-only vault. Set `OBSYNC_LEGACY_BUNDLE` to a trusted local 0.2.x main.js when running `npm test` to exercise the old reader on the third vault.
+
+Repeat the following checks on disposable real vaults with the same relay. These checks are still required on desktop, iOS and Android.
+
+1. Opt in on desktop first. Install and enable Linter, change a rule, select a theme and add a snippet. Wait for sync, then opt in on mobile and restart when prompted. Verify the rule, active list, theme and snippet. Verify Obsync still connects and each workspace is unchanged.
+2. Change independent Linter rules offline. Reconnect and verify both rules on both devices after restart. Change the same property differently and verify only that property requires a decision. Open and close each vault several times and check that unchanged settings create no history.
+3. Exclude a plugin, disable hotkey sync and install a desktop-only plugin on desktop. Verify the other device retains its local choices without removing anything on desktop. Enable individual approval and decline an update. Verify the shared version survives.
+4. Interrupt a package replacement and reopen the receiving vault offline. Check that the manifest, JavaScript and CSS belong to one release. Confirm a remote uninstall, inspect the retained data and recover the old package into the private recovery directory.
